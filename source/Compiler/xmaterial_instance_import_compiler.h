@@ -371,6 +371,33 @@ namespace xmaterial_instance::import
             return bCut;
         }
 
+        // What an alpha holds (C137, Tomas 2026-11-27: "if a texture has a mix of 0 or 1 in the Alpha channel then is consider a punch throw
+        // texture... otherwise... an alpha texture"), as Godot's Image::detect_alpha (core/io/image.cpp: < 2 or > 253 of 255 is 0 or 1): only 0
+        // and 1 is a cut-out (CUT); values between blend (BLEND) once more than blend_share_v of the texels are between, so the soft edges of a
+        // cut-out (leaves) keep it a cut-out. Channel: 3 the alpha of a color map (none without one), 0 the red of an opacity map
+        enum class alpha_kind : std::uint8_t { NONE, CUT, BLEND };
+        static constexpr float blend_share_v = 0.20f;      // ponytail: one share for every model. Bistro 2026-11-27: cut-outs <= 7.75 % between (cypress), real alphas >= 48 % (Ren hair, lens 100 %)
+        alpha_kind AlphaOf(const std::wstring& Path, int Channel) const noexcept
+        {
+            if (Channel == 3 && Info(Path).m_Channels != 4) return alpha_kind::NONE;
+            FILE* pFile = OpenImage(Full(Path));
+            if (!pFile) return alpha_kind::NONE;
+            int W, H, C;
+            auto* pData = stbi_load_from_file(pFile, &W, &H, &C, 4);
+            std::fclose(pFile);
+            if (!pData) return alpha_kind::NONE;
+            std::size_t nZero = 0, nBetween = 0;
+            const std::size_t n = std::size_t(W) * std::size_t(H);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const auto A = pData[i * 4 + Channel];
+                nZero += A < 2;  nBetween += A >= 2 && A <= 253;
+            }
+            stbi_image_free(pData);
+            if (float(nBetween) > blend_share_v * float(n)) return alpha_kind::BLEND;
+            return nZero + nBetween > 0 ? alpha_kind::CUT : alpha_kind::NONE;
+        }
+
         // Whether a specular map's alpha holds anything: Bistro's _spec maps keep the roughness there (their mortar is the bright part; read as smoothness, mortar and
         // streaks were mirrors, Tomas 2026-11-04). An opaque one has none to give
         bool HasRoughnessInAlpha(const std::wstring& Path) const noexcept
@@ -786,36 +813,56 @@ namespace xmaterial_instance::import
             };
 
             //
+            // The alpha (C137): what the material says first - a glTF's alphaMode (BLEND, MASK, OPAQUE; xraw3d's AlphaMode 2, 1, 0) - else what its
+            // alpha holds (AlphaOf: only 0 and 1 cuts out, values between blend), else an opacity below 1 blends (glTF baseColorFactor.a, OBJ d)
+            //
+            const auto  AlphaMode = Param(M, "AlphaMode");                 // "" when the model has none (not a glTF)
+            const float OpacityF  = Param(M, "OpacityFactor").empty() ? 1.0f : std::strtof(Param(M, "OpacityFactor").c_str(), nullptr);
+            if (AlphaMode == "0") Opacity.clear();                         // opaque: the alpha is not a coverage (glTF 2.0, alphaMode)
+            const alpha_kind TexAlpha = AlphaMode == "0" ? alpha_kind::NONE
+                                      : !Opacity.empty() ? (AlphaOf(Opacity, 0) == alpha_kind::BLEND ? alpha_kind::BLEND : alpha_kind::CUT)     // (an opacity map is there to cut, at least)
+                                      : !Diffuse.empty() ? AlphaOf(Diffuse, 3) : alpha_kind::NONE;
+            const alpha_kind Alpha    = AlphaMode == "2" ? alpha_kind::BLEND : AlphaMode == "1" ? alpha_kind::CUT : AlphaMode == "0" ? alpha_kind::NONE
+                                      : TexAlpha != alpha_kind::NONE ? TexAlpha : OpacityF < 1.0f ? alpha_kind::BLEND : alpha_kind::NONE;
+            const bool  bAlphaTest  = Alpha == alpha_kind::CUT, bBlend = Alpha == alpha_kind::BLEND, bHasAlpha = bAlphaTest || bBlend;
+            const auto  Chosen      = bAlphaTest ? m_Settings.m_AlphaTest : bBlend ? m_Settings.m_Translucent : m_Settings.m_Material;
+            const auto  ChosenDecls = Decls(Chosen);            if (bHasAlpha && m_Info) m_Info(std::format("Import Materials: material {}: {} ({})", M.m_Name, bBlend ? "translucent" : "alpha tested"
+                , AlphaMode == "2" ? "the model says BLEND" : AlphaMode == "1" ? "the model says MASK" : TexAlpha == alpha_kind::BLEND ? "its alpha has values between 0 and 1"
+                : TexAlpha == alpha_kind::CUT ? "its alpha is only 0 and 1" : "its opacity is below 1"));
+            // The alpha's texture: a cut-out's mips keep the coverage; a blended alpha is filtered as it is, and never in BC1's one bit
+            const auto AlphaUsage = [&](xtexture_rsc::descriptor& D)
+            {
+                D.m_UsageType            = bBlend ? xtexture_rsc::usage_type::COLOR_AND_ALPHA : xtexture_rsc::usage_type::COLOR_AND_CUTOUT;
+                D.m_Compression          = bBlend && m_Settings.AlbedoAlpha() == xtexture_rsc::compression_format::RGBA_BC1_A1 ? xtexture_rsc::compression_format::RGBA_BC7 : m_Settings.AlbedoAlpha();
+                D.m_bFillAveColorByAlpha = true;
+            };
+            const std::string AlphaKey  = bBlend ? "|blend" : "";
+            const char*       AlphaName = bBlend ? "alpha" : "cut out";
+
+            //
             // Albedo
             //
-            bool bAlphaTest = false;
             xrsc::texture_ref Albedo;
+            bool              bFactorAlpha = false;        // the opacity went into the albedo's own factor or constant
             if (!Diffuse.empty())
             {
-                if (!Opacity.empty())      // (maps of another size are brought to the largest by the texture compiler)
+                if (bHasAlpha && !Opacity.empty())      // (maps of another size are brought to the largest by the texture compiler)
                 {
-                    bAlphaTest = true;
-                    Albedo = Texture(xstrtool::UTF16ToUTF8(Diffuse + L"|" + Opacity), Stem(Diffuse) + " (color, cut out)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
+                    Albedo = Texture(xstrtool::UTF16ToUTF8(Diffuse + L"|" + Opacity) + AlphaKey, Stem(Diffuse) + std::format(" (color, {})", AlphaName), InstanceGuid, [&](xtexture_rsc::descriptor& D)
                     {
-                        D.m_UsageType            = xtexture_rsc::usage_type::COLOR_AND_CUTOUT;     // an alpha-tested material: the mips keep the coverage
-                        D.m_Compression          = m_Settings.AlbedoAlpha();
-                        D.m_bFillAveColorByAlpha = true;
-                        D.m_InputVariant         = Mixed({ Channel(Diffuse, from::RGB, to::RGB), Channel(Opacity, from::R, to::A) });
+                        AlphaUsage(D);
+                        D.m_InputVariant = Mixed({ Channel(Diffuse, from::RGB, to::RGB), Channel(Opacity, from::R, to::A) });
                     });
                 }
-
-                if (!bAlphaTest && HasCutOut(Diffuse))
+                else if (bHasAlpha && Info(Diffuse).m_Channels == 4)
                 {
-                    bAlphaTest = true;
-                    Albedo = Texture(xstrtool::UTF16ToUTF8(Diffuse + L"|alpha"), Stem(Diffuse) + " (color and alpha)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
+                    Albedo = Texture(xstrtool::UTF16ToUTF8(Diffuse + L"|alpha") + AlphaKey, Stem(Diffuse) + " (color and alpha)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
                     {
-                        D.m_UsageType            = xtexture_rsc::usage_type::COLOR_AND_CUTOUT;     // an alpha-tested material: the mips keep the coverage
-                        D.m_Compression          = m_Settings.AlbedoAlpha();
-                        D.m_bFillAveColorByAlpha = true;
-                        D.m_InputVariant         = Single(Diffuse);
+                        AlphaUsage(D);
+                        D.m_InputVariant = Single(Diffuse);
                     });
                 }
-                else if (!bAlphaTest)
+                else
                 {
                     Albedo = Texture(xstrtool::UTF16ToUTF8(Diffuse), Stem(Diffuse) + " (color)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
                     {
@@ -825,16 +872,13 @@ namespace xmaterial_instance::import
                     });
                 }
             }
-            else if (RawDiffuse.empty() && !Opacity.empty())
+            else if (RawDiffuse.empty() && !Opacity.empty() && bHasAlpha)
             {
-                // A cut-out with no color map (feathers): the color the model gives the material, with the opacity map in the alpha
-                bAlphaTest = true;
+                // A cut-out (or a blend) with no color map (feathers): the color the model gives the material, with the opacity map in the alpha
                 const auto C = EmissiveMax > 0 ? std::array{ Emissive[0] / EmissiveMax, Emissive[1] / EmissiveMax, Emissive[2] / EmissiveMax } : std::array{ Color[0], Color[1], Color[2] };
-                Albedo = Texture(std::format("color_{:.3f}_{:.3f}_{:.3f}|{}", C[0], C[1], C[2], xstrtool::UTF16ToUTF8(Opacity)), Stem(Opacity) + " (color, cut out)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
+                Albedo = Texture(std::format("color_{:.3f}_{:.3f}_{:.3f}|{}{}", C[0], C[1], C[2], xstrtool::UTF16ToUTF8(Opacity), AlphaKey), Stem(Opacity) + std::format(" (color, {})", AlphaName), InstanceGuid, [&](xtexture_rsc::descriptor& D)
                 {
-                    D.m_UsageType            = xtexture_rsc::usage_type::COLOR_AND_CUTOUT;     // an alpha-tested material: the mips keep the coverage
-                    D.m_Compression          = m_Settings.AlbedoAlpha();
-                    D.m_bFillAveColorByAlpha = true;
+                    AlphaUsage(D);
                     D.m_InputVariant         = Mixed({ Constant(C[0], to::R), Constant(C[1], to::G), Constant(C[2], to::B), Channel(Opacity, from::R, to::A) });
                 });
             }
@@ -850,24 +894,31 @@ namespace xmaterial_instance::import
                     D.m_InputVariant  = Mixed({ Constant(1, to::R), Constant(0, to::G), Constant(1, to::B), Constant(1, to::A) });
                 });
             }
-            else if (const auto D = Decls(m_Settings.m_Material); Has(D, { "BaseColorFactor" }))
+            else if (Has(ChosenDecls, { "BaseColorFactor" }))
             {
                 const auto C = EmissiveMax > 0 ? std::array{ Emissive[0] / EmissiveMax, Emissive[1] / EmissiveMax, Emissive[2] / EmissiveMax } : std::array{ Color[0], Color[1], Color[2] };
                 Albedo = White();
-                Factor(D, "BaseColorFactor", { C[0], C[1], C[2], 1 });
+                Factor(ChosenDecls, "BaseColorFactor", { C[0], C[1], C[2], bBlend ? OpacityF : 1.0f });      // (the material multiplies the texture's alpha by it)
+                bFactorAlpha = true;
             }
             else
             {
-                const auto C = EmissiveMax > 0 ? std::array{ Emissive[0] / EmissiveMax, Emissive[1] / EmissiveMax, Emissive[2] / EmissiveMax } : std::array{ Color[0], Color[1], Color[2] };
-                Albedo = Texture(std::format("color_{:.3f}_{:.3f}_{:.3f}", C[0], C[1], C[2]), M.m_Name + " (color)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
+                const auto  C = EmissiveMax > 0 ? std::array{ Emissive[0] / EmissiveMax, Emissive[1] / EmissiveMax, Emissive[2] / EmissiveMax } : std::array{ Color[0], Color[1], Color[2] };
+                const float A = bBlend ? OpacityF : 1.0f;
+                Albedo = Texture(std::format("color_{:.3f}_{:.3f}_{:.3f}", C[0], C[1], C[2]) + (A < 1.0f ? std::format("_{:.3f}", A) : std::string{}), M.m_Name + " (color)", InstanceGuid, [&](xtexture_rsc::descriptor& D)
                 {
-                    D.m_UsageType    = xtexture_rsc::usage_type::COLOR;
+                    D.m_UsageType    = A < 1.0f ? xtexture_rsc::usage_type::COLOR_AND_ALPHA : xtexture_rsc::usage_type::COLOR;
                     D.m_Compression  = xtexture_rsc::compression_format::RGBA_UNCOMPRESSED;
                     D.m_bSRGB        = false;               // the model's colors are linear
                     D.m_bGenerateMips = false;
-                    D.m_InputVariant = Mixed({ Constant(C[0], to::R), Constant(C[1], to::G), Constant(C[2], to::B), Constant(1, to::A) });
+                    D.m_InputVariant = Mixed({ Constant(C[0], to::R), Constant(C[1], to::G), Constant(C[2], to::B), Constant(A, to::A) });
                 });
+                bFactorAlpha = true;
             }
+            // A blend's opacity over its color map's alpha (glTF: texture alpha x baseColorFactor.a), and a MASK's own cutoff
+            if (bBlend && !bFactorAlpha && OpacityF < 1.0f && Has(ChosenDecls, { "BaseColorFactor" })) Factor(ChosenDecls, "BaseColorFactor", { 1, 1, 1, OpacityF });
+            if (AlphaMode == "1" && Has(ChosenDecls, { "Alpha Cutoff" }))
+                Factor(ChosenDecls, "Alpha Cutoff", { std::strtof(Param(M, "AlphaCutoff").c_str(), nullptr), 0, 0, 0 });
 
             //
             // Normal
@@ -925,7 +976,7 @@ namespace xmaterial_instance::import
             else                                      { Mixes.push_back(Constant(Emission, to::A));                Key += std::format("|e{:.0f}", Emission); }
 
             const bool bConstantORME = Size.empty();
-            const auto ORMEDecls     = bConstantORME ? Decls(bAlphaTest ? m_Settings.m_AlphaTest : m_Settings.m_Material) : std::vector<xmaterial::param_decl>{};
+            const auto ORMEDecls     = bConstantORME ? ChosenDecls : std::vector<xmaterial::param_decl>{};
             const bool bORMEFactors  = bConstantORME && Has(ORMEDecls, { "RoughnessFactor", "MetallicFactor", "EmissiveColor" });
             if (bORMEFactors)
             {
@@ -951,7 +1002,7 @@ namespace xmaterial_instance::import
             // The instance
             //
             xmaterial_instance::descriptor Instance;
-            const auto Material = bAlphaTest ? m_Settings.m_AlphaTest : m_Settings.m_Material;
+            const auto Material = Chosen;
             if (!LoadTemplate(Instance, Material))
             {
                 m_Warning(std::format("Import Materials: material {}: the material {:016X} has no template of its slots yet (compile it first): its instance is not made", M.m_Name, Material.m_Instance.m_Value));

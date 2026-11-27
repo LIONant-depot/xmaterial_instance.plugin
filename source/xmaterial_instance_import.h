@@ -17,12 +17,14 @@ namespace xmaterial_instance::import
     // The PBR materials of the example project (Assets/DefaultAssets/Materials): what a new descriptor starts with
     inline constexpr std::uint64_t default_pbr_material_v            = 0x8D45F86DC5F2C003ull;   // "Default PBR Material"
     inline constexpr std::uint64_t default_pbr_alpha_test_material_v = 0xFF22104E737E58EBull;   // "PBR Alpha Test"
+    inline constexpr std::uint64_t default_pbr_translucent_material_v = 0x196760506F8C3095ull;  // "PBR Translucent" (Translucent, casts no shadow; C137)
 
     struct settings
     {
         bool                    m_bImport       = true;          // a new geometry imports the materials of its model
         xrsc::material_ref      m_Material      = { .m_Instance = { default_pbr_material_v } };
         xrsc::material_ref      m_AlphaTest     = { .m_Instance = { default_pbr_alpha_test_material_v } };
+        xrsc::material_ref      m_Translucent   = { .m_Instance = { default_pbr_translucent_material_v } };
 
         // The compression the generated textures are made with, by what they hold. They are ordinary textures once made (edit one in its own editor): a
         // change here is for the textures made from now on. Textures of a constant (a plain color, a flat normal) are never compressed.
@@ -50,13 +52,15 @@ namespace xmaterial_instance::import
             if (!m_bImport) return;
             if (m_Material.empty())  Errors.push_back("Import Materials: pick the PBR material the imported materials are made from");
             if (m_AlphaTest.empty()) Errors.push_back("Import Materials: pick the PBR material used by the imported materials that cut out (alpha test)");
+            if (m_Translucent.empty()) Errors.push_back("Import Materials: pick the PBR material used by the imported materials that blend (translucent)");
         }
 
         XPROPERTY_DEF
         ( "import_materials", settings
         , obj_member<"bImport",     &settings::m_bImport,   member_help<"Import the materials and textures of the model: the compiler makes a Material Instance (and its Textures) for each material of the model. A material slot can still take your own instance: it is then an override (the arrow beside it dismisses it)">>
         , obj_member<"Material",    &settings::m_Material,  member_help<"The PBR material the imported instances are made from (slots SamplerAlbedo, SamplerNormal, SamplerORME)">>
-        , obj_member<"AlphaTest",   &settings::m_AlphaTest, member_help<"The PBR material for the imported materials that cut out (an opacity map, or a color map with an alpha channel)">>
+        , obj_member<"AlphaTest",   &settings::m_AlphaTest, member_help<"The PBR material for the imported materials that cut out: the material says so (glTF MASK), or its alpha is only 0 and 1 (punch-through)">>
+        , obj_member<"Translucent", &settings::m_Translucent, member_help<"The PBR material for the imported materials that blend: the material says so (glTF BLEND), or its alpha has values between 0 and 1 (glass, smoke), or its opacity is below 1">>
         , obj_member<"AlbedoCompression",      &settings::m_AlbedoCompression,      member_enum_span<xtexture_rsc::compression_format_color_v>,          member_help<"The compression of the color maps (no alpha). For the textures made from now on">>
         , obj_member<"AlbedoAlphaCompression", &settings::m_AlbedoAlphaCompression, member_enum_span<xtexture_rsc::compression_format_color_cutout_v>,   member_help<"The compression of the color maps that cut out (Color + Cutout): BC7, or BC1 with 1-bit alpha for half the size. For the textures made from now on">>
         , obj_member<"NormalCompression",      &settings::m_NormalCompression,      member_enum_span<xtexture_rsc::compression_format_tangent_normal_v>, member_help<"The compression of the normal maps. For the textures made from now on">>
